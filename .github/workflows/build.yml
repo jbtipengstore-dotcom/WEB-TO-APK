@@ -1,0 +1,259 @@
+
+name: RW TIPENG APK Builder
+
+on:
+  repository_dispatch:
+    types: [rw_tipeng_build]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build RW TIPENG APK
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+
+    steps:
+
+      # 1. DOWNLOAD SOURCE
+      - name: Download source
+        env:
+          SOURCE_URL: ${{ github.event.client_payload.source_url }}
+          JOB_ID: ${{ github.event.client_payload.job_id }}
+          APP_NAME: ${{ github.event.client_payload.app_name }}
+          PACKAGE_NAME: ${{ github.event.client_payload.package_name }}
+          SOURCE_TYPE: ${{ github.event.client_payload.source_type }}
+        run: |
+          set -e
+
+          test -n "$SOURCE_URL"
+          test -n "$JOB_ID"
+          test -n "$APP_NAME"
+          test -n "$PACKAGE_NAME"
+
+          mkdir -p input/project output
+
+          curl -fL --retry 3 \
+            "$SOURCE_URL" \
+            -o input/source.zip
+
+          unzip -q input/source.zip -d input/project
+
+          echo "JOB_ID=$JOB_ID" >> "$GITHUB_ENV"
+          echo "APP_NAME=$APP_NAME" >> "$GITHUB_ENV"
+          echo "PACKAGE_NAME=$PACKAGE_NAME" >> "$GITHUB_ENV"
+          echo "SOURCE_TYPE=$SOURCE_TYPE" >> "$GITHUB_ENV"
+
+          echo "SOURCE BERHASIL DIUNDUH"
+
+      # 2. SETUP JAVA
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # 3. SETUP NODE
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      # 4. ANDROID SDK
+      - name: Configure Android SDK
+        run: |
+          set -e
+
+          SDK="$ANDROID_HOME"
+
+          test -d "$SDK" || {
+            echo "Android SDK tidak ditemukan"
+            exit 1
+          }
+
+          SDKMANAGER=$(find "$SDK/cmdline-tools" \
+            -type f -name sdkmanager 2>/dev/null \
+            | sort -V | tail -n 1)
+
+          if [ -z "$SDKMANAGER" ]; then
+            echo "sdkmanager tidak ditemukan"
+            exit 1
+          fi
+
+          echo "$SDK/platform-tools" >> "$GITHUB_PATH"
+          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+
+          yes | "$SDKMANAGER" \
+            --sdk_root="$SDK" --licenses || true
+
+          "$SDKMANAGER" --sdk_root="$SDK" \
+            --install \
+            "platform-tools" \
+            "platforms;android-34" \
+            "build-tools;34.0.0"
+
+          echo "ANDROID SDK SIAP"
+
+      # 5. BUILD HTML TO APK
+      - name: Build HTML project with Capacitor
+        if: env.SOURCE_TYPE == 'html'
+        run: |
+          set -e
+
+          cd "$GITHUB_WORKSPACE/input/project"
+
+          WEBROOT="."
+
+          if [ -f www/index.html ]; then
+            WEBROOT="www"
+          fi
+
+          test -f "$WEBROOT/index.html" || {
+            echo "index.html tidak ditemukan"
+            exit 1
+          }
+
+          mkdir -p "$GITHUB_WORKSPACE/build-html"
+
+          cp -a "$WEBROOT"/. \
+            "$GITHUB_WORKSPACE/build-html"/
+
+          cd "$GITHUB_WORKSPACE"
+
+          mkdir wrapper
+          cd wrapper
+
+          npm init -y
+
+          npm install --no-audit --no-fund \
+            @capacitor/core@6 \
+            @capacitor/cli@6 \
+            @capacitor/android@6
+
+          cat > capacitor.config.json <<EOF
+          {
+            "appId": "$PACKAGE_NAME",
+            "appName": "$APP_NAME",
+            "webDir": "www"
+          }
+          EOF
+
+          mkdir www
+
+          cp -a "$GITHUB_WORKSPACE/build-html"/. www/
+
+          npx cap add android
+          npx cap sync android
+
+          cd android
+
+          chmod +x gradlew
+
+          ./gradlew --no-daemon assembleDebug
+
+          mkdir -p "$GITHUB_WORKSPACE/output"
+
+          cp app/build/outputs/apk/debug/app-debug.apk \
+            "$GITHUB_WORKSPACE/output/app.apk"
+
+          echo "HTML APK BERHASIL DIBUAT"
+
+      # 6. BUILD ANDROID PROJECT
+      - name: Build native Android Gradle
+        if: env.SOURCE_TYPE == 'android'
+        run: |
+          set -e
+
+          cd "$GITHUB_WORKSPACE/input/project"
+
+          test -f gradlew || {
+            echo "gradlew tidak ditemukan di ZIP"
+            exit 1
+          }
+
+          chmod +x gradlew
+
+          ./gradlew --no-daemon assembleDebug
+
+          APK=$(find . \
+            -path '*/build/outputs/apk/debug/*.apk' \
+            -type f | head -n 1)
+
+          test -n "$APK" || {
+            echo "File APK tidak ditemukan"
+            exit 1
+          }
+
+          mkdir -p "$GITHUB_WORKSPACE/output"
+
+          cp "$APK" "$GITHUB_WORKSPACE/output/app.apk"
+
+          echo "ANDROID APK BERHASIL DIBUAT"
+
+      # 7. CHECK APK
+      - name: Verify APK
+        if: success()
+        run: |
+          set -e
+
+          test -s output/app.apk
+
+          ls -lh output/app.apk
+
+          echo "APK SIAP DIUPLOAD"
+
+      # 8. UPLOAD TO CPANEL
+      - name: Upload APK to cPanel
+        if: success()
+        env:
+          CALLBACK_URL: ${{ secrets.RW_CALLBACK_URL }}
+          CALLBACK_SECRET: ${{ secrets.RW_CALLBACK_SECRET }}
+        run: |
+          set -e
+
+          test -n "$CALLBACK_URL" || {
+            echo "RW_CALLBACK_URL belum diatur"
+            exit 1
+          }
+
+          test -n "$CALLBACK_SECRET" || {
+            echo "RW_CALLBACK_SECRET belum diatur"
+            exit 1
+          }
+
+          curl -fL --retry 2 \
+            --max-time 180 \
+            -X POST "$CALLBACK_URL" \
+            -H "Authorization: Bearer $CALLBACK_SECRET" \
+            -F "job_id=$JOB_ID" \
+            -F "apk=@output/app.apk"
+
+          echo "APK BERHASIL DIKIRIM KE CPANEL"
+
+      # 9. REPORT FAILURE
+      - name: Report build failure
+        if: failure()
+        env:
+          CALLBACK_URL: ${{ secrets.RW_CALLBACK_URL }}
+          CALLBACK_SECRET: ${{ secrets.RW_CALLBACK_SECRET }}
+          JOB_ID: ${{ github.event.client_payload.job_id }}
+        run: |
+          if [ -z "$CALLBACK_URL" ] || \
+             [ -z "$CALLBACK_SECRET" ]; then
+            echo "Callback belum dikonfigurasi"
+            exit 0
+          fi
+
+          curl -sS --max-time 30 \
+            -X POST "$CALLBACK_URL" \
+            -H "Authorization: Bearer $CALLBACK_SECRET" \
+            -F "job_id=$JOB_ID" \
+            -F "status=failed" \
+            -F "error=Build APK gagal. Periksa GitHub Actions."
+
+          echo "LAPORAN KEGAGALAN DIKIRIM"
