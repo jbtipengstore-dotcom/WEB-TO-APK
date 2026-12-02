@@ -1,0 +1,88 @@
+name: RW TIPENG APK Builder
+on:
+  repository_dispatch:
+    types: [rw_tipeng_build]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - name: Download source
+        env:
+          SOURCE_URL: ${{ github.event.client_payload.source_url }}
+          JOB_ID: ${{ github.event.client_payload.job_id }}
+          APP_NAME: ${{ github.event.client_payload.app_name }}
+          PACKAGE_NAME: ${{ github.event.client_payload.package_name }}
+          SOURCE_TYPE: ${{ github.event.client_payload.source_type }}
+        run: |
+          mkdir -p input output
+          curl -fL "$SOURCE_URL" -o input/source.zip
+          unzip -q input/source.zip -d input/project
+          echo "JOB_ID=$JOB_ID" >> "$GITHUB_ENV"
+          echo "APP_NAME=$APP_NAME" >> "$GITHUB_ENV"
+          echo "PACKAGE_NAME=$PACKAGE_NAME" >> "$GITHUB_ENV"
+          echo "SOURCE_TYPE=$SOURCE_TYPE" >> "$GITHUB_ENV"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - name: Build HTML project with Capacitor
+        if: env.SOURCE_TYPE == 'html'
+        run: |
+          cd "$GITHUB_WORKSPACE/input/project"
+          WEBROOT="."
+          if [ -d www ]; then WEBROOT="www"; fi
+          test -f "$WEBROOT/index.html" || (echo "index.html tidak ditemukan di root atau www/" && exit 1)
+          mkdir -p "$GITHUB_WORKSPACE/build-html"
+          cp -a "$WEBROOT"/. "$GITHUB_WORKSPACE/build-html"/
+          cd "$GITHUB_WORKSPACE"
+          mkdir wrapper && cd wrapper
+          npm init -y
+          npm install @capacitor/core @capacitor/cli @capacitor/android
+          cat > capacitor.config.json <<EOF
+          {"appId":"$PACKAGE_NAME","appName":"$APP_NAME","webDir":"www"}
+          EOF
+          mkdir www && cp -a "$GITHUB_WORKSPACE/build-html"/. www/
+          npx cap add android
+          npx cap sync android
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug
+          mkdir -p "$GITHUB_WORKSPACE/output"
+          cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/output/app.apk"
+      - name: Build native Android Gradle project
+        if: env.SOURCE_TYPE == 'android'
+        run: |
+          cd "$GITHUB_WORKSPACE/input/project"
+          test -f gradlew || (echo "gradlew tidak ditemukan di root project ZIP" && exit 1)
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleDebug
+          APK="$(find . -path '*/build/outputs/apk/debug/*.apk' -type f | head -n 1)"
+          test -n "$APK" || (echo "APK debug tidak ditemukan" && exit 1)
+          mkdir -p "$GITHUB_WORKSPACE/output"
+          cp "$APK" "$GITHUB_WORKSPACE/output/app.apk"
+      - name: Upload APK to cPanel
+        if: success()
+        env:
+          CALLBACK_URL: ${{ secrets.RW_CALLBACK_URL }}
+          CALLBACK_SECRET: ${{ secrets.RW_CALLBACK_SECRET }}
+        run: |
+          curl -fL -X POST "$CALLBACK_URL" \
+            -H "Authorization: Bearer $CALLBACK_SECRET" \
+            -F "job_id=$JOB_ID" \
+            -F "apk=@output/app.apk"
+      - name: Report build failure
+        if: failure()
+        env:
+          CALLBACK_URL: ${{ secrets.RW_CALLBACK_URL }}
+          CALLBACK_SECRET: ${{ secrets.RW_CALLBACK_SECRET }}
+        run: |
+          curl -sS -X POST "$CALLBACK_URL" \
+            -H "Authorization: Bearer $CALLBACK_SECRET" \
+            -F "job_id=${{ github.event.client_payload.job_id }}" \
+            -F "status=failed" \
+            -F "error=Build gagal. Periksa log GitHub Actions untuk detail."
+            
